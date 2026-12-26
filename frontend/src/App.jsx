@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 
-const API = 'http://localhost:5000';
-const WS_URL = 'ws://localhost:5000/ws?matchId=demo&since=0';
+const API = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:5000/ws';
+const WS_URL = `${WS_BASE}?matchId=demo&since=0`;
 
 export default function App() {
   const [page, setPage] = useState('home'); // home | live | fixtures | fanzone | ranks
@@ -10,6 +11,7 @@ export default function App() {
   const [leaderboard, setLeaderboard] = useState([]);
   const [chat, setChat] = useState([]);
   const [chatText, setChatText] = useState('');
+  const [chatError, setChatError] = useState('');
   const [status, setStatus] = useState('Connecting');
 
   // Auth
@@ -109,7 +111,8 @@ export default function App() {
 
   const sc = match?.scorecard;
   const latestBall = balls[0];
-  const nextOver = latestBall ? latestBall.over_num + 1 : 1;
+  const currentOverFromScorecard = sc ? Math.floor(parseFloat(sc.overs) || 0) : 0;
+  const nextOver = Math.max(currentOverFromScorecard, latestBall?.over_num ?? 0) + 1;
 
   const submitPrediction = async (bucket) => {
     if (!token) {
@@ -141,6 +144,7 @@ export default function App() {
 
   const sendChat = async (e) => {
     e.preventDefault();
+    setChatError('');
     if (!token) {
       setShowAuth(true);
       return;
@@ -155,9 +159,14 @@ export default function App() {
         },
         body: JSON.stringify({ text: chatText }),
       });
-      if (res.ok) setChatText('');
-    } catch (err) {
-      console.error('Chat error:', err);
+      const data = await res.json();
+      if (!res.ok) {
+        setChatError(data.error || 'Could not send message');
+      } else {
+        setChatText('');
+      }
+    } catch {
+      setChatError('Network error sending message');
     }
   };
 
@@ -411,6 +420,11 @@ export default function App() {
                 </div>
               ))}
             </div>
+            {chatError && (
+              <div style={{ padding: '0 16px 8px', color: '#f87171', fontSize: 12 }}>
+                {chatError}
+              </div>
+            )}
             <form onSubmit={sendChat} style={{ display: 'flex', gap: 10, padding: 16, borderTop: '1px solid #1e293b' }}>
               <input className="input" placeholder={user ? 'Type your message...' : 'Log in to chat'} value={chatText} onChange={(e) => setChatText(e.target.value)} />
               <button type="submit" className="btn btn-blue">Send</button>
@@ -439,6 +453,21 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Footer */}
+      <footer style={{ borderTop: '1px solid #1e293b', background: '#050911', padding: '24px 5%', marginTop: 40, textAlign: 'center', color: '#64748b', fontSize: 13 }}>
+        <div className="container" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ fontWeight: 800, color: '#f8fafc', letterSpacing: '0.5px' }}>
+            KRIK<span style={{ color: '#38bdf8' }}>BUZZ</span> LIVE
+          </div>
+          <div>Real-time Cricket Broadcast • Predictions • Fan Zone</div>
+          <div style={{ display: 'flex', gap: 16 }}>
+            <button onClick={() => navigate('home')} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>Home</button>
+            <button onClick={() => navigate('live')} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>Live Match</button>
+            <button onClick={() => navigate('ranks')} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>Leaderboard</button>
+          </div>
+        </div>
+      </footer>
 
       {/* Auth Modal */}
       {showAuth && (

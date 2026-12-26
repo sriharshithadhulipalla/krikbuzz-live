@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const db = require('./db');
+const { generateBall, getScorecard } = require('./simulator');
 const { signToken, requireAuth, requireAdmin } = require('./auth');
 
 const app = express();
@@ -53,7 +54,45 @@ app.post('/api/auth/login', (req, res) => {
   const token = signToken(user);
   res.json({ token, user });
 });
+// GET /api/matches
+app.get('/api/matches', (req, res) => {
+  const matches = db.prepare('SELECT * FROM matches').all();
+  const enriched = matches.map((m) => ({
+    ...m,
+    scorecard: getScorecard(m.id),
+  }));
+  res.json({ matches: enriched });
+});
 
+// GET /api/matches/:id/balls?since=<seq>
+app.get('/api/matches/:id/balls', (req, res) => {
+  const matchId = req.params.id;
+  const since = parseInt(req.query.since, 10) || 0;
+  const balls = db
+    .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
+    .all(matchId, since);
+  res.json({ balls });
+});
+
+// POST /api/matches/:id/simulate (admin only)
+app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, (req, res) => {
+  const matchId = req.params.id;
+  const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
+  if (!match) return res.status(404).json({ error: 'Match not found' });
+
+  const ball = generateBall(matchId);
+  res.status(201).json({ type: 'ball', ...ball });
+});
+
+// Start always-live demo match simulator (1 ball every 3 seconds)
+setInterval(() => {
+  try {
+    const ball = generateBall('demo');
+    console.log(`[DEMO] seq=${ball.seq} ${ball.over_num}.${ball.ball_in_over} runs=${ball.runs} wkt=${ball.is_wicket}`);
+  } catch (err) {
+    console.error('Simulator error:', err.message);
+  }
+}, 3000);
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);

@@ -7,6 +7,7 @@ const { signToken, requireAuth, requireAdmin } = require('./auth');
 const http = require('http');
 const { WebSocketServer } = require('ws');
 const { BUCKETS, scoreOverPredictions } = require('./predictions');
+const { moderateMessage, generateCommentary, answerMatchQuestion } = require('./ai');
 
 const app = express();
 app.use(cors());
@@ -74,7 +75,11 @@ app.get('/api/matches/:id/balls', (req, res) => {
   const since = parseInt(req.query.since, 10) || 0;
   const balls = db
     .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
-    .all(matchId, since);
+    .all(matchId, since)
+    .map((b) => ({
+      ...b,
+      commentary: b.commentary || generateCommentary(b),
+    }));
   res.json({ balls });
 });
 
@@ -89,7 +94,11 @@ app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, (req, res) => {
   if (ball.is_legal && ball.ball_in_over === 6) {
     scoreOverPredictions(matchId, ball.innings, ball.over_num);
   }
-  res.status(201).json({ type: 'ball', ...ball });
+  res.status(201).json({
+    type: 'ball',
+    commentary: ball.commentary || generateCommentary(ball),
+    ...ball,
+  });
 });
 
 // POST /api/matches/:id/predictions
@@ -150,6 +159,7 @@ app.get('/api/matches/:id/leaderboard', (req, res) => {
 
   res.json({ leaderboard });
 });
+
 // Simple in-memory rate limiter for chat: 5 messages per 10 seconds per user
 const chatRateLimit = new Map();
 
@@ -174,8 +184,8 @@ app.get('/api/matches/:id/chat', (req, res) => {
   res.json({ messages });
 });
 
-// POST /api/matches/:id/chat
-app.post('/api/matches/:id/chat', requireAuth, (req, res) => {
+// POST /api/matches/:id/chat (rate-limited + AI moderation returning HTTP 422)
+app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
   const matchId = req.params.id;
   const { text } = req.body || {};
 
@@ -185,6 +195,11 @@ app.post('/api/matches/:id/chat', requireAuth, (req, res) => {
 
   if (!checkChatRateLimit(req.user.id)) {
     return res.status(429).json({ error: 'Slow down! Too many messages.' });
+  }
+
+  const mod = await moderateMessage(text.trim());
+  if (mod.flagged) {
+    return res.status(422).json({ error: mod.reason });
   }
 
   const cleanText = text.trim().slice(0, 300);
@@ -205,6 +220,18 @@ app.post('/api/matches/:id/chat', requireAuth, (req, res) => {
 
   res.status(201).json({ message });
 });
+
+// POST /api/matches/:id/ask (grounded strictly in SQLite data)
+app.post('/api/matches/:id/ask', (req, res) => {
+  const matchId = req.params.id;
+  const { question } = req.body || {};
+  if (!question || !question.trim()) {
+    return res.status(400).json({ error: 'question is required' });
+  }
+  const answer = answerMatchQuestion(matchId, question);
+  res.json({ answer });
+});
+
 // --- WebSocket Hub ---
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
@@ -215,7 +242,11 @@ const rooms = new Map();
 function broadcastBall(matchId, ball) {
   const clients = rooms.get(matchId);
   if (!clients) return;
-  const payload = JSON.stringify({ type: 'ball', ...ball });
+  const payload = JSON.stringify({
+    type: 'ball',
+    commentary: ball.commentary || generateCommentary(ball),
+    ...ball,
+  });
   for (const ws of clients) {
     if (ws.readyState === ws.OPEN) {
       ws.send(payload);
@@ -234,7 +265,13 @@ wss.on('connection', (ws, req) => {
     .all(matchId, since);
 
   for (const ball of missedBalls) {
-    ws.send(JSON.stringify({ type: 'ball', ...ball }));
+    ws.send(
+      JSON.stringify({
+        type: 'ball',
+        commentary: ball.commentary || generateCommentary(ball),
+        ...ball,
+      })
+    );
   }
 
   // 2. Join live room for this match

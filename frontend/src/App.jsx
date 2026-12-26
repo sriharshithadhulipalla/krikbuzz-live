@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://localhost:5000/ws';
-const WS_URL = `${WS_BASE}?matchId=demo&since=0`;
 
 export default function App() {
   const [page, setPage] = useState('home'); // home | live | fixtures | fanzone | ranks
@@ -13,6 +12,14 @@ export default function App() {
   const [chatText, setChatText] = useState('');
   const [chatError, setChatError] = useState('');
   const [status, setStatus] = useState('Connecting');
+
+  // Ask the match (M6)
+  const [question, setQuestion] = useState('');
+  const [askAnswer, setAskAnswer] = useState('');
+  const [askLoading, setAskLoading] = useState(false);
+
+  // Track last seq for WebSocket reconnect replay (M3)
+  const lastSeqRef = useRef(0);
 
   // Auth
   const [token, setToken] = useState(() => localStorage.getItem('kb_token') || '');
@@ -51,25 +58,48 @@ export default function App() {
       .then((d) => setChat(d.messages || []))
       .catch(() => {});
 
-    const ws = new WebSocket(WS_URL);
-    ws.onopen = () => setStatus('LIVE');
-    ws.onclose = () => setStatus('Offline');
-    ws.onerror = () => setStatus('Offline');
+    let ws;
+    let reconnectTimer;
+    let unmounted = false;
 
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (data.type === 'ball') {
-        setBalls((prev) => {
-          if (prev.some((b) => b.seq === data.seq)) return prev;
-          return [data, ...prev].slice(0, 50);
-        });
-        fetchMatchAndLeaderboard();
-      } else if (data.type === 'chat') {
-        setChat((prev) => [...prev.slice(-49), data]);
-      }
+    const connect = () => {
+      if (unmounted) return;
+      const wsUrl = `${WS_BASE}?matchId=demo&since=${lastSeqRef.current}`;
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => setStatus('LIVE');
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'ball') {
+          if (typeof data.seq === 'number' && data.seq > lastSeqRef.current) {
+            lastSeqRef.current = data.seq;
+          }
+          setBalls((prev) => {
+            if (prev.some((b) => b.seq === data.seq)) return prev;
+            return [data, ...prev].slice(0, 50);
+          });
+          fetchMatchAndLeaderboard();
+        } else if (data.type === 'chat') {
+          setChat((prev) => [...prev.slice(-49), data]);
+        }
+      };
+
+      ws.onerror = () => setStatus('Offline');
+      ws.onclose = () => {
+        if (unmounted) return;
+        setStatus('Reconnecting');
+        reconnectTimer = setTimeout(connect, 2000);
+      };
     };
 
-    return () => ws.close();
+    connect();
+
+    return () => {
+      unmounted = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) ws.close();
+    };
   }, []);
 
   const handleAuth = async (e) => {
@@ -113,6 +143,14 @@ export default function App() {
   const latestBall = balls[0];
   const currentOverFromScorecard = sc ? Math.floor(parseFloat(sc.overs) || 0) : 0;
   const nextOver = Math.max(currentOverFromScorecard, latestBall?.over_num ?? 0) + 1;
+
+  // Run rate calculation (overs formatted as "O.B")
+  const runRate = (() => {
+    if (!sc || !sc.overs) return '0.00';
+    const [oStr, bStr = '0'] = String(sc.overs).split('.');
+    const legalBalls = (parseInt(oStr, 10) || 0) * 6 + (parseInt(bStr, 10) || 0);
+    return legalBalls > 0 ? ((sc.runs * 6) / legalBalls).toFixed(2) : '0.00';
+  })();
 
   const submitPrediction = async (bucket) => {
     if (!token) {
@@ -170,6 +208,26 @@ export default function App() {
     }
   };
 
+  const askMatch = async (e) => {
+    e.preventDefault();
+    if (!question.trim()) return;
+    setAskLoading(true);
+    setAskAnswer('');
+    try {
+      const res = await fetch(`${API}/api/matches/demo/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question }),
+      });
+      const data = await res.json();
+      setAskAnswer(res.ok ? data.answer : data.error || 'Could not get an answer');
+    } catch {
+      setAskAnswer('Network error reaching the match assistant.');
+    } finally {
+      setAskLoading(false);
+    }
+  };
+
   const navigate = (target) => {
     setPage(target);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -220,13 +278,13 @@ export default function App() {
               <div>
                 <div className="hero-kicker">
                   <span className="live-dot" />
-                  {status === 'LIVE' ? 'Live Match Broadcast' : 'Match Center'}
+                  {status === 'LIVE' ? 'Live Match Broadcast' : status}
                 </div>
                 <h1 className="hero-title">
                   Live For <span>Cricket</span>
                 </h1>
                 <p className="hero-sub">
-                  Real-time ball-by-ball commentary, instant over predictions, live fan chat, and global leaderboards—all in one place.
+                  Real-time ball-by-ball commentary, instant over predictions, live fan chat, and AI match Q&A—all in one place.
                 </p>
                 <div className="hero-ctas">
                   <button className="btn btn-blue" onClick={() => navigate('live')}>Watch Live Match</button>
@@ -243,7 +301,7 @@ export default function App() {
                   {sc ? `${sc.runs}/${sc.wickets}` : '0/0'}
                 </div>
                 <p style={{ fontSize: 13, color: '#94a3b8', marginBottom: 18 }}>
-                  {sc ? `${sc.overs} Overs bowled` : 'Connecting to feed...'}
+                  {sc ? `${sc.overs} Overs • CRR ${runRate}` : 'Connecting to feed...'}
                 </p>
                 <button className="btn btn-blue" style={{ width: '100%' }} onClick={() => navigate('live')}>
                   Open Live Scorecard →
@@ -267,7 +325,7 @@ export default function App() {
                 <div>
                   <span className="live-badge"><span className="live-dot" /> In Progress</span>
                   <div className="vs-score">{sc ? `${sc.runs}/${sc.wickets}` : '0/0'}</div>
-                  <div style={{ fontSize: 13, color: '#94a3b8' }}>Overs: {sc ? sc.overs : '0.0'}</div>
+                  <div style={{ fontSize: 13, color: '#94a3b8' }}>Overs: {sc ? sc.overs : '0.0'} • CRR: {runRate}</div>
                 </div>
                 <div>
                   <div className="team-code" style={{ borderColor: '#f59e0b' }}>AUS</div>
@@ -320,24 +378,59 @@ export default function App() {
             <div className="panel">
               <div className="panel-header">
                 <span>Live Ball-by-Ball Commentary</span>
-                <span className="live-badge"><span className="live-dot" /> {sc ? `${sc.runs}/${sc.wickets} (${sc.overs})` : status}</span>
+                <span className="live-badge">
+                  <span className="live-dot" />
+                  {sc ? `${sc.runs}/${sc.wickets} (${sc.overs}) • CRR ${runRate}` : status}
+                </span>
               </div>
-              <div className="panel-body" style={{ maxHeight: 540, overflowY: 'auto' }}>
+              <div className="panel-body" style={{ maxHeight: 580, overflowY: 'auto' }}>
+                {balls.length === 0 && (
+                  <p style={{ color: '#94a3b8', fontSize: 14 }}>Waiting for the next delivery...</p>
+                )}
                 {balls.map((b) => (
-                  <div key={b.seq} className={`ball-row ${ballClass(b)}`}>
-                    <div>
-                      <strong style={{ color: '#38bdf8', marginRight: 10 }}>{b.over_num}.{b.ball_in_over}</strong>
-                      <strong>{b.batsman}</strong> <span style={{ color: '#94a3b8', fontSize: 12 }}>({b.bowler})</span>
+                  <div key={b.seq} className={`ball-row ${ballClass(b)}`} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <strong style={{ color: '#38bdf8', marginRight: 10 }}>{b.over_num}.{b.ball_in_over}</strong>
+                        <strong>{b.batsman}</strong> <span style={{ color: '#94a3b8', fontSize: 12 }}>({b.bowler})</span>
+                      </div>
+                      <strong style={{ fontSize: 15 }}>
+                        {b.is_wicket ? 'WICKET' : b.extra_type ? `${b.runs} (${b.extra_type})` : `${b.runs} run${b.runs === 1 ? '' : 's'}`}
+                      </strong>
                     </div>
-                    <strong style={{ fontSize: 15 }}>
-                      {b.is_wicket ? 'WICKET' : b.extra_type ? `${b.runs} (${b.extra_type})` : `${b.runs} run${b.runs === 1 ? '' : 's'}`}
-                    </strong>
+                    {b.commentary && (
+                      <div style={{ fontSize: 12, color: '#cbd5e1' }}>{b.commentary}</div>
+                    )}
                   </div>
                 ))}
               </div>
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              {/* Ask the match (M6b) */}
+              <div className="panel">
+                <div className="panel-header">Ask The Match (AI)</div>
+                <div className="panel-body">
+                  <form onSubmit={askMatch} style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      className="input"
+                      placeholder='e.g. "Who is the top scorer?"'
+                      value={question}
+                      onChange={(e) => setQuestion(e.target.value)}
+                      aria-label="Ask a question about the match"
+                    />
+                    <button type="submit" className="btn btn-blue" disabled={askLoading}>
+                      {askLoading ? '...' : 'Ask'}
+                    </button>
+                  </form>
+                  {askAnswer && (
+                    <div style={{ fontSize: 13, color: '#e2e8f0', background: '#13203b', padding: '10px 12px', borderRadius: 8, borderLeft: '3px solid #38bdf8' }}>
+                      {askAnswer}
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="panel">
                 <div className="panel-header">Predict Over {nextOver}</div>
                 <div className="panel-body">
@@ -384,7 +477,7 @@ export default function App() {
                 <span style={{ color: '#38bdf8' }}>{sc ? `${sc.runs}/${sc.wickets}` : '0/0'}</span>
                 <span>{match?.team_b || 'AUS'}</span>
               </div>
-              <div className="match-card-meta">{sc ? `${sc.overs} Overs` : 'In progress'}</div>
+              <div className="match-card-meta">{sc ? `${sc.overs} Overs • CRR ${runRate}` : 'In progress'}</div>
               <button className="btn btn-blue" onClick={() => navigate('live')}>Watch Live</button>
             </div>
             {upcomingMatches.map((m, i) => (

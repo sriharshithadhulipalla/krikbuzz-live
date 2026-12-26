@@ -6,6 +6,8 @@ const { generateBall, getScorecard } = require('./simulator');
 const { signToken, requireAuth, requireAdmin } = require('./auth');
 const http = require('http');
 const { WebSocketServer } = require('ws');
+const { BUCKETS, scoreOverPredictions } = require('./predictions');
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -55,6 +57,7 @@ app.post('/api/auth/login', (req, res) => {
   const token = signToken(user);
   res.json({ token, user });
 });
+
 // GET /api/matches
 app.get('/api/matches', (req, res) => {
   const matches = db.prepare('SELECT * FROM matches').all();
@@ -82,7 +85,70 @@ app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, (req, res) => {
   if (!match) return res.status(404).json({ error: 'Match not found' });
 
   const ball = generateBall(matchId);
+  broadcastBall(matchId, ball);
+  if (ball.is_legal && ball.ball_in_over === 6) {
+    scoreOverPredictions(matchId, ball.innings, ball.over_num);
+  }
   res.status(201).json({ type: 'ball', ...ball });
+});
+
+// POST /api/matches/:id/predictions
+app.post('/api/matches/:id/predictions', requireAuth, (req, res) => {
+  const matchId = req.params.id;
+  const { innings, over, bucket } = req.body || {};
+
+  if (!innings || over === undefined || !BUCKETS.includes(bucket)) {
+    return res.status(400).json({ error: 'innings, over, and valid bucket (0-5, 6-10, 11+) are required' });
+  }
+
+  // Lock check: reject if any ball has already been bowled in this over
+  const started = db
+    .prepare('SELECT id FROM balls WHERE match_id = ? AND innings = ? AND over_num = ? LIMIT 1')
+    .get(matchId, innings, over);
+
+  if (started) {
+    return res.status(400).json({ error: 'Over has already started; predictions are locked' });
+  }
+
+  try {
+    const info = db
+      .prepare(`
+        INSERT INTO predictions (match_id, user_id, innings, over_num, bucket)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(matchId, req.user.id, innings, over, bucket);
+
+    res.status(201).json({
+      id: info.lastInsertRowid,
+      match_id: matchId,
+      innings,
+      over,
+      bucket,
+    });
+  } catch (err) {
+    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      return res.status(409).json({ error: 'You already submitted a prediction for this over' });
+    }
+    res.status(500).json({ error: 'Failed to save prediction' });
+  }
+});
+
+// GET /api/matches/:id/leaderboard
+app.get('/api/matches/:id/leaderboard', (req, res) => {
+  const matchId = req.params.id;
+  const leaderboard = db
+    .prepare(`
+      SELECT u.id AS user_id, u.name,
+             COALESCE(SUM(p.points_awarded), 0) AS total_points,
+             COUNT(p.id) AS predictions_made
+      FROM users u
+      LEFT JOIN predictions p ON p.user_id = u.id AND p.match_id = ?
+      GROUP BY u.id
+      ORDER BY total_points DESC, u.name ASC
+    `)
+    .all(matchId);
+
+  res.json({ leaderboard });
 });
 
 // --- WebSocket Hub ---
@@ -134,6 +200,9 @@ setInterval(() => {
   try {
     const ball = generateBall('demo');
     broadcastBall('demo', ball);
+    if (ball.is_legal && ball.ball_in_over === 6) {
+      scoreOverPredictions('demo', ball.innings, ball.over_num);
+    }
     console.log(`[DEMO] seq=${ball.seq} ${ball.over_num}.${ball.ball_in_over} runs=${ball.runs} wkt=${ball.is_wicket}`);
   } catch (err) {
     console.error('Simulator error:', err.message);

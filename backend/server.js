@@ -150,7 +150,61 @@ app.get('/api/matches/:id/leaderboard', (req, res) => {
 
   res.json({ leaderboard });
 });
+// Simple in-memory rate limiter for chat: 5 messages per 10 seconds per user
+const chatRateLimit = new Map();
 
+function checkChatRateLimit(userId) {
+  const now = Date.now();
+  const windowMs = 10_000;
+  const maxMsgs = 5;
+  const timestamps = (chatRateLimit.get(userId) || []).filter((t) => now - t < windowMs);
+  if (timestamps.length >= maxMsgs) return false;
+  timestamps.push(now);
+  chatRateLimit.set(userId, timestamps);
+  return true;
+}
+
+// GET /api/matches/:id/chat
+app.get('/api/matches/:id/chat', (req, res) => {
+  const matchId = req.params.id;
+  const messages = db
+    .prepare('SELECT * FROM chat_messages WHERE match_id = ? ORDER BY id DESC LIMIT 50')
+    .all(matchId)
+    .reverse();
+  res.json({ messages });
+});
+
+// POST /api/matches/:id/chat
+app.post('/api/matches/:id/chat', requireAuth, (req, res) => {
+  const matchId = req.params.id;
+  const { text } = req.body || {};
+
+  if (!text || !text.trim()) {
+    return res.status(400).json({ error: 'Message text is required' });
+  }
+
+  if (!checkChatRateLimit(req.user.id)) {
+    return res.status(429).json({ error: 'Slow down! Too many messages.' });
+  }
+
+  const cleanText = text.trim().slice(0, 300);
+  const info = db
+    .prepare('INSERT INTO chat_messages (match_id, user_id, user_name, text) VALUES (?, ?, ?, ?)')
+    .run(matchId, req.user.id, req.user.name, cleanText);
+
+  const message = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(info.lastInsertRowid);
+
+  // Broadcast to live WebSocket room
+  const clients = rooms.get(matchId);
+  if (clients) {
+    const payload = JSON.stringify({ type: 'chat', ...message });
+    for (const ws of clients) {
+      if (ws.readyState === ws.OPEN) ws.send(payload);
+    }
+  }
+
+  res.status(201).json({ message });
+});
 // --- WebSocket Hub ---
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });

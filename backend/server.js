@@ -4,7 +4,8 @@ const bcrypt = require('bcryptjs');
 const db = require('./db');
 const { generateBall, getScorecard } = require('./simulator');
 const { signToken, requireAuth, requireAdmin } = require('./auth');
-
+const http = require('http');
+const { WebSocketServer } = require('ws');
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -84,16 +85,62 @@ app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, (req, res) => {
   res.status(201).json({ type: 'ball', ...ball });
 });
 
+// --- WebSocket Hub ---
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+// Map of matchId -> Set of connected WebSocket clients
+const rooms = new Map();
+
+function broadcastBall(matchId, ball) {
+  const clients = rooms.get(matchId);
+  if (!clients) return;
+  const payload = JSON.stringify({ type: 'ball', ...ball });
+  for (const ws of clients) {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(payload);
+    }
+  }
+}
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const matchId = url.searchParams.get('matchId') || 'demo';
+  const since = parseInt(url.searchParams.get('since'), 10) || 0;
+
+  // 1. Replay missed balls in order before live ones
+  const missedBalls = db
+    .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
+    .all(matchId, since);
+
+  for (const ball of missedBalls) {
+    ws.send(JSON.stringify({ type: 'ball', ...ball }));
+  }
+
+  // 2. Join live room for this match
+  if (!rooms.has(matchId)) {
+    rooms.set(matchId, new Set());
+  }
+  rooms.get(matchId).add(ws);
+
+  ws.on('close', () => {
+    const clients = rooms.get(matchId);
+    if (clients) clients.delete(ws);
+  });
+});
+
 // Start always-live demo match simulator (1 ball every 3 seconds)
 setInterval(() => {
   try {
     const ball = generateBall('demo');
+    broadcastBall('demo', ball);
     console.log(`[DEMO] seq=${ball.seq} ${ball.over_num}.${ball.ball_in_over} runs=${ball.runs} wkt=${ball.is_wicket}`);
   } catch (err) {
     console.error('Simulator error:', err.message);
   }
 }, 3000);
+
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+server.listen(PORT, () => {
+  console.log(`Server + WebSocket running on http://localhost:${PORT}`);
 });
